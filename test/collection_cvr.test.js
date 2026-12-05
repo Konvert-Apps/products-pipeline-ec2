@@ -109,7 +109,7 @@ describe("refreshMaterializedViews isolation", () => {
 
     await p.refreshMaterializedViews(brand, DAY); // must not throw
 
-    assert.equal(pool.calls.length, 4);
+    assert.equal(pool.calls.length, 6);
     assert.equal(pool.released, 1);
     assert.ok(
       console.warn.mock.calls.some((c) => /Collection MV refresh skipped/.test(c.arguments[0])),

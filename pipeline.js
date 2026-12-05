@@ -1201,6 +1201,33 @@ export async function ensureTablesForBrand(brand) {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
 
+    // Homepage CVR: one row per brand-local day. Same rule as the collection
+    // MV: orders whose visit STARTED on the homepage / homepage sessions.
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS mv_homepage_sessions_daily (
+        date DATE NOT NULL,
+        sessions INT NOT NULL DEFAULT 0,
+        orders INT NOT NULL DEFAULT 0,
+        conversion_rate_pct DECIMAL(7,4) NOT NULL DEFAULT 0,
+        PRIMARY KEY (date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
+    // Store-page CVR (/pages/<handle>, e.g. landing / offer / about pages):
+    // one row per brand-local day per exact page path, same rule as the
+    // collection MV.
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS mv_page_sessions_by_path_daily (
+        date DATE NOT NULL,
+        page_path VARCHAR(500) NOT NULL,
+        sessions INT NOT NULL DEFAULT 0,
+        orders INT NOT NULL DEFAULT 0,
+        conversion_rate_pct DECIMAL(7,4) NOT NULL DEFAULT 0,
+        PRIMARY KEY (date, page_path(200)),
+        KEY idx_date (date)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+
     await conn.query(`
       CREATE TABLE IF NOT EXISTS pipeline_metadata (
         key_name VARCHAR(100) PRIMARY KEY,
@@ -2222,6 +2249,110 @@ export const COLLECTION_MV_UPSERT_SQL = `
         conversion_rate_pct = VALUES(conversion_rate_pct)
     `;
 
+// A store-page landing is EXACTLY /pages/<handle> (one non-empty segment).
+// /pages/, /pages/a/b, /collections/<h>, /products/<p>, / are not.
+export const PAGE_PATH_REGEX = "^/pages/[^/]+$";
+
+// Store-page CVR for one brand-local day (params: [date, date]):
+//   sessions = SUM(sessions) of the snapshot rows whose normalized landing path
+//              is an exact /pages/<handle>, whatever landing_page_type Shopify
+//              gave them; all UTM / referrer rows of a page summed into one total;
+//   orders   = COUNT(DISTINCT order_id) whose normalized landing path
+//              (shopify_orders.landing_page_path) is that exact page path;
+//   cvr      = orders / sessions * 100, 4dp; 0 without sessions.
+export const PAGE_MV_UPSERT_SQL = `
+      INSERT INTO mv_page_sessions_by_path_daily
+      (date, page_path, sessions, orders, conversion_rate_pct)
+      SELECT
+        s.date,
+        s.page_path,
+        s.sessions,
+        COALESCE(o.orders, 0) AS orders,
+        CASE
+          WHEN s.sessions > 0
+            THEN ROUND(COALESCE(o.orders, 0) / s.sessions * 100, 4)
+          ELSE 0
+        END AS conversion_rate_pct
+      FROM (
+        SELECT
+          date,
+          LOWER(landing_page_path_norm) AS page_path,
+          SUM(sessions) AS sessions
+        FROM product_sessions_snapshot
+        WHERE date = ?
+          AND LOWER(landing_page_path_norm) REGEXP '${PAGE_PATH_REGEX}'
+        GROUP BY date, LOWER(landing_page_path_norm)
+      ) s
+      LEFT JOIN (
+        SELECT
+          created_dt AS created_date,
+          landing_page_path AS page_path,
+          COUNT(DISTINCT order_id) AS orders
+        FROM shopify_orders
+        WHERE created_dt = ?
+          AND landing_page_path REGEXP '${PAGE_PATH_REGEX}'
+        GROUP BY created_dt, landing_page_path
+      ) o
+        ON o.page_path    = s.page_path
+       AND o.created_date = s.date
+      ON DUPLICATE KEY UPDATE
+        sessions            = VALUES(sessions),
+        orders              = VALUES(orders),
+        conversion_rate_pct = VALUES(conversion_rate_pct)
+    `;
+
+// Homepage CVR for one brand-local day (params: [date, date, date]):
+//   sessions = SUM(sessions) of the snapshot rows Shopify types 'Homepage'
+//              (all UTM / referrer rows of the day summed into one total);
+//   orders   = COUNT(DISTINCT order_id) whose normalized landing path
+//              (shopify_orders.landing_page_path) is a homepage path: '/' or
+//              any path Shopify typed as Homepage that day (e.g. a locale
+//              homepage such as /en), so sessions and orders cover the same pages;
+//   cvr      = orders / sessions * 100, 4dp; 0 without sessions.
+export const HOMEPAGE_MV_UPSERT_SQL = `
+      INSERT INTO mv_homepage_sessions_daily
+      (date, sessions, orders, conversion_rate_pct)
+      SELECT
+        s.date,
+        s.sessions,
+        COALESCE(o.orders, 0) AS orders,
+        CASE
+          WHEN s.sessions > 0
+            THEN ROUND(COALESCE(o.orders, 0) / s.sessions * 100, 4)
+          ELSE 0
+        END AS conversion_rate_pct
+      FROM (
+        SELECT
+          date,
+          SUM(sessions) AS sessions
+        FROM product_sessions_snapshot
+        WHERE date = ?
+          AND landing_page_type = 'Homepage'
+        GROUP BY date
+      ) s
+      LEFT JOIN (
+        SELECT
+          created_dt AS created_date,
+          COUNT(DISTINCT order_id) AS orders
+        FROM shopify_orders
+        WHERE created_dt = ?
+          AND landing_page_path IN (
+            SELECT '/'
+            UNION
+            SELECT LOWER(landing_page_path_norm)
+            FROM product_sessions_snapshot
+            WHERE date = ?
+              AND landing_page_type = 'Homepage'
+          )
+        GROUP BY created_dt
+      ) o
+        ON o.created_date = s.date
+      ON DUPLICATE KEY UPDATE
+        sessions            = VALUES(sessions),
+        orders              = VALUES(orders),
+        conversion_rate_pct = VALUES(conversion_rate_pct)
+    `;
+
 export async function refreshMaterializedViews(brand, targetYmd) {
   const conn = await brand.pool.getConnection();
 
@@ -2436,6 +2567,26 @@ export async function refreshMaterializedViews(brand, targetYmd) {
     } catch (err) {
       console.warn(
         `[${brand.name}] Collection MV refresh skipped for ${targetYmd}: ${err.message}`,
+      );
+    }
+
+    // ---------- HOMEPAGE MV ----------
+    // Isolated for the same reason as the collection MV.
+    try {
+      await conn.query(HOMEPAGE_MV_UPSERT_SQL, [targetYmd, targetYmd, targetYmd]);
+    } catch (err) {
+      console.warn(
+        `[${brand.name}] Homepage MV refresh skipped for ${targetYmd}: ${err.message}`,
+      );
+    }
+
+    // ---------- STORE PAGE (/pages/) MV ----------
+    // Isolated for the same reason as the collection MV.
+    try {
+      await conn.query(PAGE_MV_UPSERT_SQL, [targetYmd, targetYmd]);
+    } catch (err) {
+      console.warn(
+        `[${brand.name}] Page MV refresh skipped for ${targetYmd}: ${err.message}`,
       );
     }
 

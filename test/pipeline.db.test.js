@@ -76,6 +76,8 @@ describe("ensureTablesForBrand", () => {
       "product_landing_mapping",
       "mv_product_sessions_by_campaign_daily",
       "mv_collection_sessions_by_path_daily",
+      "mv_homepage_sessions_daily",
+      "mv_page_sessions_by_path_daily",
       "pipeline_metadata",
       "hourly_sessions_summary_shopify",
       "hourly_product_sessions",
@@ -194,10 +196,10 @@ describe("upsertProductSessionsSnapshot", () => {
 });
 
 describe("refreshMaterializedViews", () => {
-  test("upserts the type, path, campaign and collection MVs for the date", async () => {
+  test("upserts the type, path, campaign, collection, homepage and page MVs for the date", async () => {
     const brand = makeBrand();
     await p.refreshMaterializedViews(brand, DAY);
-    const [type, path, campaign, collection] = brand.pool.calls;
+    const [type, path, campaign, collection, homepage, page] = brand.pool.calls;
     assert.match(type.sql, /INSERT INTO mv_product_sessions_by_type_daily/);
     assert.deepEqual(type.params, [DAY]);
     assert.match(path.sql, /INSERT INTO mv_product_sessions_by_path_daily/);
@@ -206,7 +208,11 @@ describe("refreshMaterializedViews", () => {
     assert.deepEqual(campaign.params, [DAY, DAY]);
     assert.match(collection.sql, /INSERT INTO mv_collection_sessions_by_path_daily/);
     assert.deepEqual(collection.params, [DAY, DAY]);
-    assert.equal(brand.pool.calls.length, 4);
+    assert.match(homepage.sql, /INSERT INTO mv_homepage_sessions_daily/);
+    assert.deepEqual(homepage.params, [DAY, DAY, DAY]);
+    assert.match(page.sql, /INSERT INTO mv_page_sessions_by_path_daily/);
+    assert.deepEqual(page.params, [DAY, DAY]);
+    assert.equal(brand.pool.calls.length, 6);
     assert.equal(brand.pool.released, 1);
   });
 
