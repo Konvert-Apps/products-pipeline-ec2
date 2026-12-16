@@ -186,6 +186,20 @@ describe("safeRun", () => {
     assert.deepEqual(posts[0].arguments[2].headers, { "x-pipeline-key": "hdr" });
   });
 
+  test("a run that could not fetch from Shopify is reported as failed, never completed", async () => {
+    process.env.MANAGER_COMPLETED_ENDPOINT = COMPLETED;
+    process.env.MANAGER_FAILED_ENDPOINT = FAILED;
+    mockShopifyQL(axios, {
+      onPost: async (url) => (url.includes("myshopify.com") ? httpResp(403) : null),
+    });
+    await p.safeRun("manual_http", { runId: "r-fetch" });
+
+    const posts = managerPosts();
+    assert.deepEqual(posts.map((c) => c.arguments[0]), [FAILED]);
+    assert.equal(posts[0].arguments[1].runId, "r-fetch");
+    assert.ok(console.error.mock.calls.some((c) => /Incomplete run, existing data kept/.test(String(c.arguments[1]?.message))));
+  });
+
   test("manual runs without manager endpoints just warn", async () => {
     mockShopifyQL(axios);
     await p.safeRun("manual_http", { runId: "r2" });

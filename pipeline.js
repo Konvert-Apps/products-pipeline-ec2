@@ -26,6 +26,7 @@ import fs from "fs";
 import express from "express";
 import { pathToFileURL } from "url";
 import crypto from "crypto";
+import { withShopifyAuth, ShopifyAuthError } from "./shopifyAuth.js";
 import {
   todayYMDInTimeZone,
   sleep,
@@ -1404,13 +1405,13 @@ export async function syncProductsForBrand(brand) {
     while (url) {
       console.log(`[${brand.tag}] Fetching products page ${page}...`);
 
-      const resp = await axios.get(url, {
+      const resp = await withShopifyAuth(brand, (token) => axios.get(url, {
         headers: {
-          "X-Shopify-Access-Token": brand.accessToken,
+          "X-Shopify-Access-Token": token,
           "Content-Type": "application/json",
         },
         validateStatus: () => true,
-      });
+      }));
 
       if (resp.status === 429) {
         const retry = Number(resp.headers["retry-after"] || "3");
@@ -1477,6 +1478,7 @@ export async function syncProductsForBrand(brand) {
       `[${brand.tag}] Product sync completed. Upserted ~${total} rows.`,
     );
   } catch (err) {
+    if (err instanceof ShopifyAuthError) throw err; // not synced: don't record today's sync
     console.error(`[${brand.tag}] Product sync failed:`, err);
   } finally {
     conn.release();
@@ -1567,14 +1569,14 @@ export async function fetchShopifyQLSessions(brand, targetYmd = null) {
     let pageRows = null;
     let attempt = 1;
     while (attempt <= MAX_RETRIES) {
-      const resp = await axios.post(url, graphql, {
+      const resp = await withShopifyAuth(brand, (token) => axios.post(url, graphql, {
         headers: {
           "Content-Type": "application/json",
-          "X-Shopify-Access-Token": brand.accessToken,
+          "X-Shopify-Access-Token": token,
         },
         timeout: 60000,
         validateStatus: () => true,
-      });
+      }));
 
       if (resp.status === 429) {
         const retry = Number(resp.headers["retry-after"] || "3");
@@ -1711,14 +1713,14 @@ export async function fetchShopifyQLHourlySessions(brand, targetYmd = null) {
   };
 
   while (true) {
-    const resp = await axios.post(url, graphql, {
+    const resp = await withShopifyAuth(brand, (token) => axios.post(url, graphql, {
       headers: {
         "Content-Type": "application/json",
-        "X-Shopify-Access-Token": brand.accessToken,
+        "X-Shopify-Access-Token": token,
       },
       timeout: 60000,
       validateStatus: () => true,
-    });
+    }));
 
     if (resp.status === 429) {
       const retry = Number(resp.headers["retry-after"] || "3");
@@ -1729,10 +1731,19 @@ export async function fetchShopifyQLHourlySessions(brand, targetYmd = null) {
       continue;
     }
 
-    if (resp.status !== 200 || resp.data.errors) return [];
+    // A failed fetch is not an empty day: returning [] here would write zeros.
+    if (resp.status !== 200 || resp.data.errors) {
+      throw new ShopifyQLFetchError(
+        `[${brand.tag}] ShopifyQL hourly failed: HTTP ${resp.status}.`,
+      );
+    }
 
     const res = resp.data.data?.shopifyqlQuery;
-    if (!res || res.parseErrors?.length) return [];
+    if (!res || res.parseErrors?.length) {
+      throw new ShopifyQLFetchError(
+        `[${brand.tag}] ShopifyQL hourly returned no usable data.`,
+      );
+    }
 
     return formatShopifyQLTable(res.tableData);
   }
@@ -1844,14 +1855,14 @@ export async function fetchHourlyDimensionSessions(brand, targetYmd) {
 
     let attempt = 1;
     while (attempt <= MAX_RETRIES) {
-      const resp = await axios.post(url, graphqlAll, {
+      const resp = await withShopifyAuth(brand, (token) => axios.post(url, graphqlAll, {
         headers: {
           "Content-Type": "application/json",
-          "X-Shopify-Access-Token": brand.accessToken,
+          "X-Shopify-Access-Token": token,
         },
         timeout: 60000,
         validateStatus: () => true,
-      });
+      }));
 
       if (resp.status === 429) {
         const retry = Number(resp.headers["retry-after"] || "3");
@@ -1957,6 +1968,7 @@ export async function fetchHourlyDimensionSessions(brand, targetYmd) {
       break;
     }
   } catch (err) {
+    if (err instanceof ShopifyAuthError) throw err; // the hourly slices would fail too
     console.warn(
       `[${brand.tag}] Hourly dimension single-query attempt failed; falling back to 24 hourly slices: ${err?.message}`,
     );
@@ -1971,14 +1983,14 @@ export async function fetchHourlyDimensionSessions(brand, targetYmd) {
     let succeeded = false;
     let attempt = 1;
     while (attempt <= MAX_RETRIES) {
-      const resp = await axios.post(url, graphql, {
+      const resp = await withShopifyAuth(brand, (token) => axios.post(url, graphql, {
         headers: {
           "Content-Type": "application/json",
-          "X-Shopify-Access-Token": brand.accessToken,
+          "X-Shopify-Access-Token": token,
         },
         timeout: 60000,
         validateStatus: () => true,
-      });
+      }));
 
       if (resp.status === 429) {
         const retry = Number(resp.headers["retry-after"] || "3");
@@ -2094,6 +2106,12 @@ export async function fetchHourlyDimensionSessions(brand, targetYmd) {
       `[${brand.tag}] Hourly dimension fetch may be TRUNCATED for ${targetYmd}. Hours with 1000-row slices: ${Array.from(hourTruncated)
         .sort((a, b) => a - b)
         .join(", ")}`,
+    );
+  }
+  // The upsert sweeps every row of the day it did not just write, so a partial day must not reach it.
+  if (skippedCount > 0) {
+    throw new ShopifyQLFetchError(
+      `[${brand.tag}] ${skippedCount} hour slice(s) could not be fetched for ${targetYmd}.`,
     );
   }
   return allRows;
@@ -2865,6 +2883,9 @@ export async function upsertHourlyProductPerformanceRollup(brand, targetYmd) {
 }
 
 // ---------- Pipeline per brand (date-aware) ----------
+// Steps skipped because Shopify could not be read; safeRun reports such a run as failed.
+const failedFetches = [];
+
 export async function processBrand(brand, requestedTargetYmd) {
   const targetYmd = requestedTargetYmd || todayYMDInTimeZone(brand.shopifyQlTimezone);
   const startTotal = Date.now();
@@ -2879,8 +2900,14 @@ export async function processBrand(brand, requestedTargetYmd) {
   const lastSync = await getLastProductSyncDate(brand);
 
   if (lastSync !== realToday) {
-    await syncProductsForBrand(brand);
-    await setLastProductSyncDate(brand, realToday);
+    try {
+      await syncProductsForBrand(brand);
+      await setLastProductSyncDate(brand, realToday);
+    } catch (err) {
+      if (!(err instanceof ShopifyAuthError)) throw err;
+      failedFetches.push(`${brand.tag}: product sync`);
+      console.error(`[${brand.tag}] Product sync failed, will retry next run: ${err.message}`);
+    }
   } else {
     console.log(
       `[${brand.tag}] Product sync already done today (${realToday}), skipping.`,
@@ -2898,6 +2925,7 @@ export async function processBrand(brand, requestedTargetYmd) {
     rows = await fetchShopifyQLSessions(brand, targetYmd);
   } catch (err) {
     if (err instanceof ShopifyQLFetchError) {
+      failedFetches.push(`${brand.tag}: sessions ${targetYmd}`);
       console.error(
         `[${brand.tag}] Skipping ${targetYmd} entirely (snapshot, MVs, and hourly steps left unchanged): ${err.message}`,
       );
@@ -2928,17 +2956,29 @@ export async function processBrand(brand, requestedTargetYmd) {
   }
 
   // Hourly summary
-  const hourly = await fetchShopifyQLHourlySessions(brand, targetYmd);
-  await upsertHourlySessionsSummary(brand, hourly, targetYmd);
+  try {
+    const hourly = await fetchShopifyQLHourlySessions(brand, targetYmd);
+    await upsertHourlySessionsSummary(brand, hourly, targetYmd);
+  } catch (err) {
+    if (!(err instanceof ShopifyQLFetchError)) throw err;
+    failedFetches.push(`${brand.tag}: hourly summary ${targetYmd}`);
+    console.error(`[${brand.tag}] Skipping hourly summary for ${targetYmd}: ${err.message}`);
+  }
 
   // Hourly product sessions with full dimensions (feature-flagged)
   if (
     HOURLY_PRODUCT_SESSIONS_ENABLED &&
     (!BACKFILL_MODE || HOURLY_PRODUCT_SESSIONS_BACKFILL_ENABLED)
   ) {
-    const hourlyDim = await fetchHourlyDimensionSessions(brand, targetYmd);
-    await upsertHourlyProductSessions(brand, hourlyDim, targetYmd);
-    await upsertHourlyProductPerformanceRollup(brand, targetYmd);
+    try {
+      const hourlyDim = await fetchHourlyDimensionSessions(brand, targetYmd);
+      await upsertHourlyProductSessions(brand, hourlyDim, targetYmd);
+      await upsertHourlyProductPerformanceRollup(brand, targetYmd);
+    } catch (err) {
+      if (!(err instanceof ShopifyQLFetchError)) throw err;
+      failedFetches.push(`${brand.tag}: hourly product sessions ${targetYmd}`);
+      console.error(`[${brand.tag}] Skipping hourly product sessions for ${targetYmd}: ${err.message}`);
+    }
   }
 
   console.log(
@@ -3062,10 +3102,16 @@ export async function safeRun(trigger = "unknown", options = {}) {
   }
 
   try {
+    failedFetches.length = 0;
     if (BACKFILL_MODE) {
       await runBackfillPipeline();
     } else {
       await runPipelineForDate(null);
+    }
+    if (failedFetches.length) {
+      throw new Error(
+        `Incomplete run, existing data kept for: ${failedFetches.slice(0, 20).join(", ")}`,
+      );
     }
     console.log(`\n[SCHED] Pipeline completed (${trigger}) @ ${fmtIST()}\n`);
 

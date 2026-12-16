@@ -160,7 +160,7 @@ describe("fetchShopifyQLHourlySessions", () => {
     assert.equal(post.mock.calls[0].arguments[0], "https://test-shop.myshopify.com/admin/api/2025-10/graphql.json");
   });
 
-  test("retries on 429 and returns [] on any other failure", async () => {
+  test("retries on 429 and throws on any other failure", async () => {
     const delays = fastTimers();
     queueAxiosPost(axios, [httpResp(429, {}, { "retry-after": "2" }), shopifyqlResp([])]);
     assert.deepEqual(await h.fetchShopifyQLHourlySessions(makeBrand(), DAY), []);
@@ -175,7 +175,7 @@ describe("fetchShopifyQLHourlySessions", () => {
       mock.restoreAll();
       silenceConsole();
       queueAxiosPost(axios, [resp]);
-      assert.deepEqual(await h.fetchShopifyQLHourlySessions(makeBrand(), DAY), []);
+      await assert.rejects(h.fetchShopifyQLHourlySessions(makeBrand(), DAY), /ShopifyQL hourly/);
     }
   });
 });
@@ -213,5 +213,24 @@ describe("run", () => {
       const deleted = pool.calls.filter((c) => /^\s*DELETE/.test(c.sql)).map((c) => c.params[0]);
       assert.deepEqual(deleted, ["2024-06-01", "2024-06-02"]);
     }
+  });
+});
+
+describe("run", () => {
+  test("a day whose fetch fails is neither deleted nor written; other days still load", async () => {
+    process.env.TOTAL_CONFIG_COUNT = "1";
+    fullBrandEnv(0);
+    fastTimers();
+    mock.method(axios, "post", async (_url, body) =>
+      body.query.includes("SINCE 2024-06-01") ? httpResp(503) : shopifyqlResp([]),
+    );
+    const exitCode = process.exitCode;
+    await h.run();
+    assert.equal(process.exitCode, 1);
+    process.exitCode = exitCode;
+
+    const writes = pools[0].calls.filter((c) => /^\s*(DELETE|INSERT)/.test(c.sql));
+    assert.ok(writes.length > 0);
+    assert.ok(writes.every((c) => c.params[0] === "2024-06-02"));
   });
 });

@@ -183,9 +183,9 @@ describe("fetchShopifyQLHourlySessions", () => {
     ["missing payload", httpResp(200, { data: {} })],
     ["parseErrors", shopifyqlResp([], { parseErrors: ["x"] })],
   ]) {
-    test(`returns [] without retrying on ${label}`, async () => {
+    test(`throws without retrying on ${label}, so no zeros are written`, async () => {
       const post = queueAxiosPost(axios, [resp]);
-      assert.deepEqual(await p.fetchShopifyQLHourlySessions(makeBrand(), DAY), []);
+      await assert.rejects(p.fetchShopifyQLHourlySessions(makeBrand(), DAY), ShopifyQLFetchError);
       assert.equal(post.mock.callCount(), 1);
     });
   }
@@ -239,7 +239,7 @@ describe("fetchHourlyDimensionSessions", () => {
     assert.ok(console.warn.mock.calls.some((c) => /socket hang up/.test(c.arguments[0])));
   });
 
-  test("skips hours that exhaust retries and flags truncated hours", async () => {
+  test("fails the whole day when any hour exhausts its retries", async () => {
     const post = mock.method(axios, "post", async (_url, body) => {
       if (/hour_of_day/.test(body.query)) return shopifyqlResp([]);
       const h = Number(body.query.match(/T(\d{2}):00:00 UNTIL/)[1]);
@@ -247,9 +247,7 @@ describe("fetchHourlyDimensionSessions", () => {
       if (h === 6) return shopifyqlResp(Array.from({ length: 1000 }, () => ({ landing_page_path: "/t" })));
       return shopifyqlResp([]);
     });
-    const rows = await p.fetchHourlyDimensionSessions(makeBrand(), DAY);
-    assert.equal(rows.length, 1000);
-    assert.ok(rows.every((r) => r.hour === 6));
+    await assert.rejects(p.fetchHourlyDimensionSessions(makeBrand(), DAY), ShopifyQLFetchError);
     assert.equal(post.mock.calls.filter((c) => !isAllHours(c) && hourOf(c) === 5).length, 2, "MAX_RETRIES=2");
     const warnings = console.warn.mock.calls.map((c) => c.arguments[0]).join("\n");
     assert.match(warnings, /PARTIAL .* Skipped hours: 5/);

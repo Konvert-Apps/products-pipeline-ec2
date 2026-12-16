@@ -11,6 +11,7 @@
 // normal hourly run and the rolling/retrospective backfill.
 
 import axios from "axios";
+import { withShopifyAuth } from "./shopifyAuth.js";
 import {
   sleep,
   formatShopifyQLTable,
@@ -125,14 +126,14 @@ export async function fetchProductTypeSales(brand, targetYmd) {
   let attempt = 1;
 
   while (attempt <= MAX_RETRIES) {
-    const resp = await axios.post(url, graphql, {
+    const resp = await withShopifyAuth(brand, (token) => axios.post(url, graphql, {
       headers: {
         "Content-Type": "application/json",
-        "X-Shopify-Access-Token": brand.accessToken,
+        "X-Shopify-Access-Token": token,
       },
       timeout: 60000,
       validateStatus: () => true,
-    });
+    }));
 
     if (resp.status === 429) {
       const retry = Number(resp.headers["retry-after"] || "3");

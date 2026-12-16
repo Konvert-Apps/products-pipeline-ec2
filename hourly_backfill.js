@@ -19,6 +19,8 @@
 import "dotenv/config";
 import mysql from "mysql2/promise";
 import axios from "axios";
+import { withShopifyAuth } from "./shopifyAuth.js";
+import { ShopifyQLFetchError } from "./shopifyql_utils.js";
 import fs from "fs";
 
 // ---------- env ----------
@@ -143,6 +145,7 @@ export function loadBrands() {
 
     brands.push({
       index: i,
+      id: process.env[`BRAND_ID_${i}`], // needed only to get a new token after a 401
       tag: brandTag,
       name: brandName,
       shopName,
@@ -222,14 +225,14 @@ export async function fetchShopifyQLHourlySessions(brand, targetYmd) {
   };
 
   while (true) {
-    const resp = await axios.post(url, graphql, {
+    const resp = await withShopifyAuth(brand, (token) => axios.post(url, graphql, {
       headers: {
         "Content-Type": "application/json",
-        "X-Shopify-Access-Token": brand.accessToken,
+        "X-Shopify-Access-Token": token,
       },
       timeout: 60000,
       validateStatus: () => true,
-    });
+    }));
 
     if (resp.status === 429) {
       const retry = Number(resp.headers["retry-after"] || "3");
@@ -238,10 +241,15 @@ export async function fetchShopifyQLHourlySessions(brand, targetYmd) {
       continue;
     }
 
-    if (resp.status !== 200 || resp.data.errors) return [];
+    // A failed fetch is not an empty day: the upsert deletes the day first.
+    if (resp.status !== 200 || resp.data.errors) {
+      throw new ShopifyQLFetchError(`[${brand.tag}] ShopifyQL hourly failed: HTTP ${resp.status}.`);
+    }
 
     const res = resp.data.data?.shopifyqlQuery;
-    if (!res || res.parseErrors?.length) return [];
+    if (!res || res.parseErrors?.length) {
+      throw new ShopifyQLFetchError(`[${brand.tag}] ShopifyQL hourly returned no usable data.`);
+    }
 
     return formatShopifyQLTable(res.tableData);
   }
@@ -307,8 +315,14 @@ export async function run() {
     console.log(`\n[HOURLY] ===== ${d} =====`);
     await Promise.all(
       brands.map(async (brand) => {
-        const hourly = await fetchShopifyQLHourlySessions(brand, d);
-        await upsertHourlySessionsSummary(brand, hourly, d);
+        try {
+          const hourly = await fetchShopifyQLHourlySessions(brand, d);
+          await upsertHourlySessionsSummary(brand, hourly, d);
+        } catch (err) {
+          if (!(err instanceof ShopifyQLFetchError)) throw err;
+          console.error(`[${brand.tag}] Keeping existing data for ${d}: ${err.message}`);
+          process.exitCode = 1;
+        }
       })
     );
   }

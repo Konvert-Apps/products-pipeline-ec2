@@ -74,6 +74,9 @@ services:
       GET_BRANDS_API: "${GET_BRANDS_API}"
       PIPELINE_AUTH_HEADER: "${PIPELINE_AUTH_HEADER}"
       PASSWORD_AES_KEY: "${PASSWORD_AES_KEY}"
+      # Used when Shopify answers 401 (brands on expiring tokens).
+      SHOPIFY_TOKEN_SERVICE_URL: "${SHOPIFY_TOKEN_SERVICE_URL:-}"
+      SHOPIFY_TOKEN_SERVICE_KEY: "${SHOPIFY_TOKEN_SERVICE_KEY:-}"
 
     volumes:
       - ./logs:/app/logs
